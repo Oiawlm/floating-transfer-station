@@ -360,6 +360,7 @@ public partial class MainWindow : Window
             LogUpdateMilestone(
                 UpdateDiagnosticsLog.InstallPhase,
                 $"版本 {version} 安装器已启动（/LOG={installerLogPath}），为更新退出应用。");
+            _pendingExitReason = $"更新安装器已启动（目标版本 {version}），为更新退出";
             RequestApplicationExit();
         }
         catch (OperationCanceledException)

@@ -97,7 +97,9 @@ public partial class MainWindow
             cancellationToken);
         if (result.ExitApplication)
         {
-            // 数据已落盘且登记已指向新目录：走免冲刷关闭路径退出本实例。
+            // 数据已落盘且登记已指向新目录：走免冲刷关闭路径退出本实例。生命周期日志留痕
+            // ——这是不经优雅关闭序列的退出路径（冲刷已在静默作用域内完成）。
+            _lifecycleLog?.ShutdownStarted($"数据目录迁移已提交（新父目录 {targetParentDirectory}），本实例让位给迁移后的新实例");
             await Dispatcher.InvokeAsync(() => Close());
         }
 
