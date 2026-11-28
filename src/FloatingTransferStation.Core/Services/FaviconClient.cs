@@ -79,6 +79,8 @@ public sealed class FaviconClient : IDisposable
     /// 发出每个网络请求前调用（含重定向跳），返回的 IAsyncDisposable 释放时归还。
     /// null=不序列化（测试直跑）。等待 origin 许可不占用条目预算——预算由调用方的
     /// entryBudget 承载、首个请求取得资格后才开始生效（链接令牌逐请求绑定）。
+    /// 许可的释放恰好一次由许可自身保证：本客户端的 finally 守卫与宿主的作用域守卫
+    /// 并存（防泄漏的另一半），任一先释放即生效。
     /// </summary>
     public Func<Uri, CancellationToken, Task<IAsyncDisposable>>? OriginPermitFactory { get; set; }
 
@@ -115,8 +117,10 @@ public sealed class FaviconClient : IDisposable
 
     /// <summary>
     /// 同源阶梯抓取入口。entryBudget：单条目总预算（宿主在取得首个执行资格后启动）；
-    /// heldPermit：宿主取得的首个执行资格（覆盖首个请求的 origin，跨 origin 时在跳界
-    /// 处释放换取新许可——同一时刻至多持有一个 origin 许可，结构上排除交叉死锁）。
+    /// heldPermit：宿主取得的首个执行资格，随调用移交本客户端——覆盖首个请求的 origin，
+    /// 跨 origin 时在跳界处释放换取新许可（同一时刻至多持有一个 origin 许可，结构上排除
+    /// 交叉死锁），任一返回/异常路径都释放一次；宿主侧的作用域守卫照旧并存，恰好一次
+    /// 由许可自身保证。
     /// 取消（OperationCanceledException）向上抛出，由调用方区分「被取代/退出」与失败。
     /// </summary>
     public async Task<FaviconFetchResult> FetchPageIconAsync(

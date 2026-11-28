@@ -123,6 +123,9 @@ internal sealed class LauncherIconService : IDisposable
     /// <summary>单条目 favicon 网络总预算（取得首个执行资格后启动）。</summary>
     private static readonly TimeSpan FaviconEntryBudget = TimeSpan.FromSeconds(20);
 
+    /// <summary>停机时等待在途抓取收束的上界（它们观察到取消后即刻退出；超时则照常继续关）。</summary>
+    private static readonly TimeSpan FetchDrainTimeout = TimeSpan.FromSeconds(1);
+
     private readonly LauncherCatalog _catalog;
     private readonly string _iconsDirectory;
     private readonly Thread _iconThread;
@@ -134,6 +137,15 @@ internal sealed class LauncherIconService : IDisposable
     private readonly FaviconFetchScheduler? _faviconScheduler;
     private readonly FaviconNegativeCache _faviconNegativeCache = new();
     private readonly HashSet<string> _startupRetryAttempted = [];
+
+    /// <summary>favicon 管线停机信号（常驻，不 Dispose——停机后才启动的重试轮任务仍要读它）：
+    /// 与条目预算合并，停机时在途抓取按取消语义收束。</summary>
+    private readonly CancellationTokenSource _shutdown = new();
+
+    /// <summary>在途抓取计数与归零信号：停机时有界等待它们退出后再释放 HTTP 客户端，
+    /// 不让任何抓取撞上已释放的客户端。</summary>
+    private int _activeFetches;
+    private readonly TaskCompletionSource _fetchesDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private LauncherIconService(
         LauncherCatalog catalog,
@@ -309,13 +321,16 @@ internal sealed class LauncherIconService : IDisposable
 
     /// <summary>
     /// favicon 抓取管线（线程池）：磁盘缓存读（stamp="ok"）→ 负缓存闸 → 同源阶梯抓取
-    /// （首个执行资格由本方法取得并作为持有许可交给客户端，条目预算在资格取得后启动）
-    /// → WIC 解码选帧 → PNG 重编码 → 发布（目标快照复核 gate 落盘与 stamp，复用
-    /// tmp→Move 协议）。取消/被取代不记负缓存；预算耗尽/阶梯耗尽记负缓存。
+    /// （首个执行资格由本方法取得，宿主以作用域守卫持有、客户端接管同一许可——释放恰好
+    /// 一次由许可自身保证；条目预算在资格取得后启动）→ WIC 解码选帧 → PNG 重编码 →
+    /// 发布（目标快照复核 gate 落盘与 stamp，复用 tmp→Move 协议）。取消/被取代不记负缓存；
+    /// 预算耗尽/阶梯耗尽记负缓存。
     /// </summary>
     private async Task FetchUrlIconAsync(LauncherItem item, string iconKey, string capturedTarget, bool bypassNegativeCache)
     {
         BitmapSource? icon = null;
+        // 登记先于一切 await：停机排空覆盖排队中与在途的全部门径，不留登记空窗。
+        using var registration = RegisterFetch();
         try
         {
             var pngPath = Path.Combine(_iconsDirectory, iconKey + ".png");
@@ -334,14 +349,16 @@ internal sealed class LauncherIconService : IDisposable
                 return;
             }
 
+            // 请求目标取发起时的快照（不读条目的当前值）：执行资格与请求必须属于同一 origin。
             if (_faviconClient is null || _faviconScheduler is null ||
-                Uri.TryCreate(item.TargetPath, UriKind.Absolute, out var pageUrl) is false ||
+                Uri.TryCreate(capturedTarget, UriKind.Absolute, out var pageUrl) is false ||
                 pageUrl.Scheme is not ("http" or "https"))
             {
                 return;
             }
 
-            // 首个执行资格（排队上限防风暴；此阶段不启动条目预算）。
+            // 首个执行资格（排队上限防风暴；此阶段不启动条目预算）。取消＝排队超时，或调度器
+            // 已停机（停机即停止接纳新获取）——两者同为「本次未执行」，记负缓存防抖。
             IAsyncDisposable heldPermit;
             try
             {
@@ -355,11 +372,21 @@ internal sealed class LauncherIconService : IDisposable
                 return;
             }
 
+            // 排队期间目标被编辑：这份资格是为旧目标取得的，不能拿去抓新目标——按被取代丢弃
+            // （不记负缓存：新目标自有它的请求）。
+            if (item.TargetPath != capturedTarget)
+            {
+                await heldPermit.DisposeAsync().ConfigureAwait(false);
+                return;
+            }
+
             await using (heldPermit.ConfigureAwait(false))
             {
-                using var budget = new CancellationTokenSource(FaviconEntryBudget);
+                // 条目预算叠加停机信号：停机时在途抓取按取消语义收束。
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+                budget.CancelAfter(FaviconEntryBudget);
                 var result = await _faviconClient
-                    .FetchPageIconAsync(item.TargetPath, budget.Token, heldPermit)
+                    .FetchPageIconAsync(capturedTarget, budget.Token, heldPermit)
                     .ConfigureAwait(false);
 
                 if (result.Candidate is not { } candidate)
@@ -407,7 +434,8 @@ internal sealed class LauncherIconService : IDisposable
         }
         catch (OperationCanceledException)
         {
-            // 条目预算耗尽＝真实失败（记负缓存防抖）；被取代的取消由快照复核剔除。
+            // 取消三源：条目预算耗尽＝真实失败（记负缓存防抖）；被取代的取消由快照复核剔除；
+            // 停机取消——服务已 Dispose、负缓存随对象消亡，无需分支。
             if (item.TargetPath == capturedTarget)
             {
                 _faviconNegativeCache.Record(iconKey, DateTimeOffset.UtcNow);
@@ -1166,11 +1194,41 @@ internal sealed class LauncherIconService : IDisposable
     /// </summary>
     internal Task<T> InvokeOnStaAsync<T>(Func<T> func) => _iconDispatcher.InvokeAsync(func).Task;
 
+    /// <summary>在途抓取登记：作用域结束即销账，归零时唤醒停机排空。</summary>
+    private FetchRegistration RegisterFetch()
+    {
+        Interlocked.Increment(ref _activeFetches);
+        return new FetchRegistration(this);
+    }
+
+    private readonly struct FetchRegistration(LauncherIconService owner) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref owner._activeFetches) == 0)
+            {
+                owner._fetchesDrained.TrySetResult();
+            }
+        }
+    }
+
+    /// <summary>
+    /// favicon 管线停机收敛（2026-11-16 剪贴板锁死事故批次 E3）：① 取消在途抓取（预算叠加
+    /// 停机信号）→ ② 停止接纳新获取并唤醒全部等待者 → ③ 有界等待在途抓取退出 →
+    /// ④ 关停图标 STA 线程 → ⑤ 释放 HTTP 客户端。信号量与停机信号都不销毁：在途许可
+    /// 的释放必须继续有效（调度器内注记）。
+    /// </summary>
     public void Dispose()
     {
+        _shutdown.Cancel();
+        _faviconScheduler?.Dispose();
+        if (Volatile.Read(ref _activeFetches) > 0)
+        {
+            _ = _fetchesDrained.Task.Wait(FetchDrainTimeout);
+        }
+
         _iconDispatcher.InvokeShutdown();
         _ = _iconThread.Join(TimeSpan.FromSeconds(2));
-        _faviconScheduler?.Dispose();
         _faviconClient?.Dispose();
     }
 }
