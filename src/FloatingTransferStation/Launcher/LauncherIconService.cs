@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -117,6 +118,14 @@ internal sealed class LauncherIconService : IDisposable
     /// 编辑目标经 AdoptEditedTarget 置空即重抓）。</summary>
     internal const string UrlIconStampOk = "ok";
 
+    /// <summary>图标管线诊断日志的文件名（数据根 logs 目录下，与 update.log／clipboard.log
+    /// 同族）。</summary>
+    internal const string DiagnosticLogFileName = "launcher-icon.log";
+
+    /// <summary>图标管线诊断日志的阶段与 kind（行格式 <c>时间|图标|失败|消息</c>）。</summary>
+    internal const string DiagnosticPhase = "图标";
+    internal const string DiagnosticFailureKind = "失败";
+
     /// <summary>启动重试轮的每条目排队上限（超时放弃并计失败，防风暴无限等待）。</summary>
     private static readonly TimeSpan StartupQueueCap = TimeSpan.FromSeconds(30);
 
@@ -138,6 +147,13 @@ internal sealed class LauncherIconService : IDisposable
     private readonly FaviconNegativeCache _faviconNegativeCache = new();
     private readonly HashSet<string> _startupRetryAttempted = [];
 
+    /// <summary>图标管线诊断日志（2026-11-16 批次 E3 日志收敛）：失败分类与未处理异常经
+    /// DiagnosticsLog 基座落 <c>&lt;数据根&gt;\logs\launcher-icon.log</c>（一行一记录、256KB
+    /// 截断保尾、IO 失败静默吞），取代无上限追加的 %TEMP% 旧日志（旧日志与测试进程共用同一
+    /// 文件，生产证据会被测试写入污染）。null＝无数据目录的易失回退（窗口直连构造/测试），
+    /// 失败不落盘——测试临时写入只进仓库内 TestResults。</summary>
+    private readonly DiagnosticsLog? _diagnostics;
+
     /// <summary>favicon 管线停机信号（常驻，不 Dispose——停机后才启动的重试轮任务仍要读它）：
     /// 与条目预算合并，停机时在途抓取按取消语义收束。</summary>
     private readonly CancellationTokenSource _shutdown = new();
@@ -154,7 +170,8 @@ internal sealed class LauncherIconService : IDisposable
         Thread iconThread,
         Dispatcher iconDispatcher,
         FaviconClient? faviconClient,
-        FaviconFetchScheduler? faviconScheduler)
+        FaviconFetchScheduler? faviconScheduler,
+        DiagnosticsLog? diagnostics)
     {
         _catalog = catalog;
         _iconsDirectory = iconsDirectory;
@@ -163,6 +180,7 @@ internal sealed class LauncherIconService : IDisposable
         _iconDispatcher = iconDispatcher;
         _faviconClient = faviconClient;
         _faviconScheduler = faviconScheduler;
+        _diagnostics = diagnostics;
     }
 
     internal static LauncherIconService Start(
@@ -170,7 +188,8 @@ internal sealed class LauncherIconService : IDisposable
         string iconsDirectory,
         Dispatcher uiDispatcher,
         FaviconClient? faviconClient = null,
-        FaviconFetchScheduler? faviconScheduler = null)
+        FaviconFetchScheduler? faviconScheduler = null,
+        DiagnosticsLog? diagnostics = null)
     {
         var dispatcherReady = new TaskCompletionSource(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -179,19 +198,15 @@ internal sealed class LauncherIconService : IDisposable
         {
             iconDispatcher = Dispatcher.CurrentDispatcher;
             // 图标管线任何未处理异常不得崩溃进程：提取失败=保持占位（可接受降级），
-            // 派发器层兜底吞掉并记录诊断日志。
+            // 派发器层兜底吞掉并记录诊断日志（日志写入自身永不抛出——旧实现的写文件异常
+            // 会穿出 Dispatcher.Run 使图标线程静默退出）。
             iconDispatcher.UnhandledException += (_, eventArgs) =>
             {
                 eventArgs.Handled = true;
-                try
-                {
-                    File.WriteAllText(
-                        Path.Combine(Path.GetTempPath(), "fts-launcher-icon-failure.log"),
-                        eventArgs.Exception.ToString());
-                }
-                catch (IOException)
-                {
-                }
+                diagnostics?.Write(
+                    DiagnosticPhase,
+                    DiagnosticFailureKind,
+                    $"图标 STA 派发器未处理异常 {Describe(eventArgs.Exception)}");
             };
             dispatcherReady.TrySetResult();
             try
@@ -217,7 +232,8 @@ internal sealed class LauncherIconService : IDisposable
             thread,
             iconDispatcher ?? uiDispatcher,
             faviconClient,
-            faviconScheduler);
+            faviconScheduler,
+            diagnostics);
     }
 
     /// <summary>UI 线程同步读内存缓存（命中为纯内存查询，零磁盘 I/O）。</summary>
@@ -391,7 +407,7 @@ internal sealed class LauncherIconService : IDisposable
 
                 if (result.Candidate is not { } candidate)
                 {
-                    LogFaviconFailure(iconKey, pageUrl, result.Failure);
+                    LogFaviconOutcome(iconKey, pageUrl, $"favicon 阶梯未产出 kind={result.Failure}");
                     if (result.Failure is not FaviconFailureKind.Network)
                     {
                         _faviconNegativeCache.Record(iconKey, DateTimeOffset.UtcNow);
@@ -403,7 +419,8 @@ internal sealed class LauncherIconService : IDisposable
                 var pngBytes = EncodePngFromCandidate(candidate);
                 if (pngBytes is null)
                 {
-                    LogFaviconFailure(iconKey, pageUrl, FaviconFailureKind.Exhausted);
+                    // 阶梯有候选但解码/重编码无产出（坏帧/不支持格式）——与「阶梯未产出」分开记。
+                    LogFaviconOutcome(iconKey, pageUrl, "favicon 候选编码未产出");
                     _faviconNegativeCache.Record(iconKey, DateTimeOffset.UtcNow);
                     return;
                 }
@@ -454,9 +471,10 @@ internal sealed class LauncherIconService : IDisposable
 
     private static Uri OriginOf(Uri pageUrl) => new($"{pageUrl.Scheme}://{pageUrl.IdnHost}:{pageUrl.Port}/");
 
-    /// <summary>favicon 失败分类日志：只记 host＋失败类别（隐私红线：不含路径与 query）。</summary>
-    private static void LogFaviconFailure(string iconKey, Uri pageUrl, FaviconFailureKind failure) =>
-        LogFailure(iconKey, new InvalidOperationException($"favicon 阶梯未产出 kind={failure} host={pageUrl.IdnHost}"));
+    /// <summary>favicon 抓取无产出的分类记录：只记 host＋失败类别（隐私红线 #44：不含路径
+    /// 与 query）。它是业务结果不是异常——不再借构造异常对象来写日志。</summary>
+    private void LogFaviconOutcome(string iconKey, Uri pageUrl, string outcome) =>
+        LogIconFailure(iconKey, $"{outcome} host={pageUrl.IdnHost}");
 
     /// <summary>WIC 解码选帧（线程池）：逐帧读元数据（只检查前 16 帧、只解码入选帧）；
     /// ≥96px 取最小者、无则取最大者；>256px 经 WIC 高质量缩放解码到 ≤256；坏帧跳过；
@@ -1153,17 +1171,35 @@ internal sealed class LauncherIconService : IDisposable
         }
     }
 
-    private static void LogFailure(string iconKey, Exception exception)
+    /// <summary>图标管线异常记录：类型全名＋消息首行＋栈顶帧（栈顶帧是定位生产缺陷的第一
+    /// 线索——旧日志靠它才追到许可双重释放的抛点）。</summary>
+    private void LogFailure(string iconKey, Exception exception) =>
+        LogIconFailure(iconKey, Describe(exception));
+
+    /// <summary>图标管线诊断日志的唯一写点（阶段与 kind 固定、措辞固定；换行折叠、截断保尾、
+    /// IO 失败静默吞由基座承载——被诊断的流绝不因日志改变行为）。</summary>
+    private void LogIconFailure(string iconKey, string message) =>
+        _diagnostics?.Write(
+            DiagnosticPhase,
+            DiagnosticFailureKind,
+            $"key={iconKey[..Math.Min(12, iconKey.Length)]}… {message}");
+
+    private static string Describe(Exception exception)
     {
-        try
+        var newline = exception.Message.IndexOfAny(['\r', '\n']);
+        var firstLine = newline >= 0 ? exception.Message[..newline] : exception.Message;
+        var frame = new StackTrace(exception, fNeedFileInfo: true).GetFrame(0);
+        var location = string.Empty;
+        if (frame?.GetMethod() is { } method)
         {
-            File.AppendAllText(
-                Path.Combine(Path.GetTempPath(), "fts-launcher-icon-failure.log"),
-                $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] key={iconKey[..Math.Min(12, iconKey.Length)]}… {exception.GetType().FullName}: {exception.Message}\n{exception.StackTrace}\n---\n");
+            location = $" @ {method.DeclaringType?.FullName}.{method.Name}";
+            if (frame.GetFileName() is { } sourceFile && frame.GetFileLineNumber() is var line && line > 0)
+            {
+                location += $"（{Path.GetFileName(sourceFile)}:{line}）";
+            }
         }
-        catch (Exception writerException) when (writerException is IOException or UnauthorizedAccessException)
-        {
-        }
+
+        return $"{exception.GetType().FullName}: {firstLine}{location}";
     }
 
     private static BitmapSource? DecodePng(byte[] bytes)

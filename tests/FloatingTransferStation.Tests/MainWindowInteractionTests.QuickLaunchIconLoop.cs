@@ -119,6 +119,39 @@ public sealed partial class MainWindowInteractionTests
     }
 
     [STATestMethod]
+    public void IconLoop_RequestIcon_ExceptionIsRecordedInLauncherIconLog()
+    {
+        // 日志收敛（批次 2026-11-16 E3）：提取请求的未处理异常经 DiagnosticsLog 落
+        // <数据根>\logs\launcher-icon.log——类型全名＋消息首行＋栈顶帧，一行一记录；
+        // 不再写 %TEMP% 下与测试进程共用的无上限日志。未注入日志的服务（其余用例）不落盘。
+        using var directory = new TestDirectory();
+        var iconsDir = Path.Combine(directory.Root, "launcher-icons");
+        var logPath = Path.Combine(directory.Root, "logs", LauncherIconService.DiagnosticLogFileName);
+        var store = new LocalStore(AppPaths.ForTests(directory.Root), new AtomicTextWriter());
+        var catalog = LauncherCatalog.LoadAsync(store, _ => { }).GetAwaiter().GetResult();
+        var item = new LauncherItem(
+            Guid.NewGuid(), LauncherKind.Application, @"C:\nonexistent\毒化目标.exe", "毒化", DateTimeOffset.UtcNow);
+        catalog.AddRangeAsync([item]).GetAwaiter().GetResult();
+
+        var uiDispatcher = Dispatcher.CurrentDispatcher;
+        using var service = LauncherIconService.Start(
+            catalog, iconsDir, uiDispatcher, diagnostics: new DiagnosticsLog(logPath));
+        service.LoadOverrideForTests = _ =>
+            throw new InvalidOperationException("毒化注入：异常必须完成等待者而非悬挂");
+
+        var (icon, done) = RequestIconAndWait(service, item, uiDispatcher, TimeSpan.FromSeconds(10));
+
+        Assert.IsTrue(done, "异常路径必须完成等待者（占位语义不变）。");
+        Assert.IsNull(icon);
+        // 写点先于完成回调投递：回调到达时该行必已落盘。
+        var lines = File.ReadAllLines(logPath);
+        Assert.AreEqual(1, lines.Length, "一次提取异常恰记一行。");
+        StringAssert.Contains(lines[0], "|图标|失败|");
+        StringAssert.Contains(lines[0], "System.InvalidOperationException: 毒化注入：异常必须完成等待者而非悬挂");
+        StringAssert.Contains(lines[0], " @ ", "异常记录必须带栈顶帧（定位生产缺陷的第一线索）。");
+    }
+
+    [STATestMethod]
     public void IconLoop_ServiceLevel_RealExe_PublishesPngAndAdvancesStamp()
     {
         var exePath = Path.Combine(
