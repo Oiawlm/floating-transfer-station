@@ -238,7 +238,8 @@ public sealed partial class MainWindowInteractionTests
         Assert.IsNull(icon, "阶梯全灭＝无图标（字形回退态）。");
         var lines = ReadLogWhenSettled(logPath);
         Assert.AreEqual(1, lines.Length, "一次失败的阶梯恰记一条分类（无许可异常伴随）。");
-        StringAssert.Contains(lines[0], "|图标|失败|favicon 阶梯未产出 kind=Exhausted host=dead.example.com");
+        StringAssert.Contains(lines[0], "|图标|失败|key=");
+        StringAssert.Contains(lines[0], " favicon 阶梯未产出 kind=Exhausted host=dead.example.com");
         Assert.IsFalse(lines[0].Contains("dead.example.com/", StringComparison.Ordinal), "隐私红线：分类日志不得携带路径。");
         AssertNoSchedulerFault(lines);
     }
