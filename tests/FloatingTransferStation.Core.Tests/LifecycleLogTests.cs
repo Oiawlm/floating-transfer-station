@@ -54,6 +54,7 @@ public sealed class LifecycleLogTests
         log.ShutdownStarted("用户请求退出（设置页「退出悬浮中转站」）");
         log.ShutdownCompleted(TimeSpan.FromMilliseconds(42));
         log.SessionEnding("Logoff");
+        log.ShutdownBypassed();
         log.ProcessExited(0);
         log.ProcessExited(1);
 
@@ -67,8 +68,11 @@ public sealed class LifecycleLogTests
         Assert.IsTrue(
             Regex.IsMatch(lines[2], LineStart + @"关闭\|里程碑\|系统会话结束（Logoff），应用随之退出$"),
             $"系统会话结束必须留痕，实际：{lines[2]}");
-        Assert.IsTrue(Regex.IsMatch(lines[3], LineStart + @"退出\|里程碑\|进程退出 code=0$"), lines[3]);
-        Assert.IsTrue(Regex.IsMatch(lines[4], LineStart + @"退出\|里程碑\|进程退出 code=1$"), lines[4]);
+        Assert.IsTrue(
+            Regex.IsMatch(lines[3], LineStart + @"关闭\|失败\|窗口被销毁但未经优雅关闭序列（关闭前冲刷保存未执行）$"),
+            $"绕过优雅关闭的销毁必须显式留痕（不能靠缺少记录来推断），实际：{lines[3]}");
+        Assert.IsTrue(Regex.IsMatch(lines[4], LineStart + @"退出\|里程碑\|进程退出 code=0$"), lines[4]);
+        Assert.IsTrue(Regex.IsMatch(lines[5], LineStart + @"退出\|里程碑\|进程退出 code=1$"), lines[5]);
     }
 
     [TestMethod]

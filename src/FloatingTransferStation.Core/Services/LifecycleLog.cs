@@ -59,6 +59,13 @@ public sealed class LifecycleLog : DiagnosticsLog
     public void ShutdownFailed(Exception exception) =>
         Write(ShutdownPhase, FailureKind, $"关闭前保存失败，应用保持运行 {Describe(exception)}");
 
+    /// <summary>窗口在未走完优雅关闭序列的情况下被销毁——关闭前的冲刷保存没有执行。典型来源：
+    /// 外部关闭请求落在窗口的隐藏所有者上（WPF 对 ShowInTaskbar=False 的窗口会建隐藏所有者），
+    /// 系统随之销毁被拥有的主窗（如 taskkill 不带 /F）；进程仍以退出码 0 结束，不留这条记录
+    /// 就只能靠「少了优雅关闭两行」来推断。</summary>
+    public void ShutdownBypassed() =>
+        Write(ShutdownPhase, FailureKind, "窗口被销毁但未经优雅关闭序列（关闭前冲刷保存未执行）");
+
     /// <param name="reason">系统会话结束的原因（注销/关机）。</param>
     public void SessionEnding(string reason) =>
         Write(ShutdownPhase, MilestoneKind, $"系统会话结束（{reason}），应用随之退出");

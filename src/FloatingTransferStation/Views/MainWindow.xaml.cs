@@ -289,6 +289,14 @@ public partial class MainWindow : Window
         Closing += MainWindow_Closing;
         Closed += (_, _) =>
         {
+            // 生命周期日志（批次 2026-11-16 E3）：未经优雅关闭序列就被销毁如实留痕——外部关闭
+            // 请求可能落在隐藏所有者窗口上，系统随之销毁本窗（Closing 不经完整序列、冲刷保存
+            // 未执行），进程却仍以退出码 0 结束，事后最像「无声消失」。
+            if (!_allowClose)
+            {
+                _lifecycleLog?.ShutdownBypassed();
+            }
+
             _dailyReviews?.Dispose();
             Application.Current?.Shutdown();
         };
