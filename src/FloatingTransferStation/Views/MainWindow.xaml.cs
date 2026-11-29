@@ -101,6 +101,12 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _globalHotkeyRegistered;
 
+    // 关闭原因（生命周期日志「为什么退出」的唯一来源，批次 2026-11-16 E3）：显式入口在发起
+    // 关闭前登记；未登记即关闭＝窗口关闭请求本身（Alt+F4、任务管理器「结束任务」、外部
+    // WM_CLOSE 等同路到达，应用层无从进一步区分）。
+    private string? _pendingExitReason;
+    private LifecycleLog? _lifecycleLog;
+
     public bool ClientAreaAnimationsEnabled
     {
         get => (bool)GetValue(ClientAreaAnimationsEnabledProperty);
@@ -150,7 +156,8 @@ public partial class MainWindow : Window
         Func<DateTimeOffset>? updateClock = null,
         DefaultSubgroupState? defaultSubgroup = null,
         AiImageNamingScheduler? aiImageNamingScheduler = null,
-        ClipboardAccessService? clipboardAccess = null)
+        ClipboardAccessService? clipboardAccess = null,
+        LifecycleLog? lifecycleLog = null)
     {
         InitializeComponent();
         _preferences = preferences ?? AppPreferences.Default;
@@ -185,6 +192,9 @@ public partial class MainWindow : Window
         _operationGate = operationGate;
         _dataDirectoryChangeService = dataDirectoryChangeService;
         _dataDirectory = dataDirectory ?? string.Empty;
+        // 进程生命周期日志（批次 2026-11-16 E3）：组合根注入（与 App 共享同一份
+        // lifecycle.log）；未注入时主窗不记（测试直连构造）。
+        _lifecycleLog = lifecycleLog;
         _activeDesignTheme = ResolveTheme(_preferences.ThemeMode);
         DesignThemeManager.Apply(this, _activeDesignTheme);
         // 自定义字体全链路：构造期按偏好设定进程级当前字体并应用到本窗；
@@ -279,6 +289,14 @@ public partial class MainWindow : Window
         Closing += MainWindow_Closing;
         Closed += (_, _) =>
         {
+            // 生命周期日志（批次 2026-11-16 E3）：未经优雅关闭序列就被销毁如实留痕——外部关闭
+            // 请求可能落在隐藏所有者窗口上，系统随之销毁本窗（Closing 不经完整序列、冲刷保存
+            // 未执行），进程却仍以退出码 0 结束，事后最像「无声消失」。
+            if (!_allowClose)
+            {
+                _lifecycleLog?.ShutdownBypassed();
+            }
+
             _dailyReviews?.Dispose();
             Application.Current?.Shutdown();
         };

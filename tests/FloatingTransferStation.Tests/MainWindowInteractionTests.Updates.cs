@@ -360,6 +360,51 @@ public sealed partial class MainWindowInteractionTests
     }
 
     [STATestMethod]
+    public void UpdateButton_AutoInstall_LifecycleLogRecordsUpdateTriggeredExit()
+    {
+        // 生命周期日志（批次 2026-11-16 E3）：更新流触发的退出必须留下确切原因——
+        // 「更新安装器已启动，为更新退出」，而不是笼统的窗口关闭请求或用户退出。
+        using var directory = new TestDirectory();
+        var fake = new FakeUpdateService { CheckResult = AvailableUpdate() };
+        var installerPath = Path.Combine(directory.Root, $"FloatingTransferStation-Setup-{UpdateVersion}.exe");
+        File.WriteAllText(installerPath, "installer");
+        fake.DownloadResult = UpdateDownloadResult.Ok(installerPath);
+        var logPath = LifecycleLog.PathFor(directory.Root);
+        var window = CreateWindow(
+            directory,
+            new BoardService(),
+            updateService: fake,
+            lifecycleLog: new LifecycleLog(logPath));
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        EventHandler closedHandler = (_, _) => closed.TrySetResult();
+        window.Closed += closedHandler;
+        try
+        {
+            window.Show();
+            ExpandCategory(window, BoardCategory.Inbox);
+            CompleteLayout(window);
+
+            ClickUpdateButton(window);
+            PumpDispatcherUntil(window.Dispatcher, closed.Task);
+        }
+        finally
+        {
+            window.Closed -= closedHandler;
+            if (window.IsLoaded)
+            {
+                CloseWindowWithoutSaving(window);
+            }
+        }
+
+        var text = File.ReadAllText(logPath);
+        StringAssert.Contains(
+            text,
+            $"|关闭|里程碑|优雅关闭开始 原因=更新安装器已启动（目标版本 {UpdateVersion}），为更新退出");
+        StringAssert.Contains(text, "|关闭|里程碑|优雅关闭完成 耗时=");
+        Assert.IsFalse(text.Contains("设置页", StringComparison.Ordinal), "更新触发的退出不得被记成用户从设置页退出。");
+    }
+
+    [STATestMethod]
     public void UpdateButton_DownloadFailure_StaysAvailableAndRetryable()
     {
         using var directory = new TestDirectory();

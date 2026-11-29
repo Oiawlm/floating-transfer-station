@@ -94,7 +94,13 @@ public partial class MainWindow
             var faviconClient = FaviconClientFactoryForTests?.Invoke() ?? new FaviconClient();
             var faviconScheduler = new FaviconFetchScheduler();
             faviconClient.OriginPermitFactory = faviconScheduler.AcquireAsync;
-            _launcherIcons = LauncherIconService.Start(_launchers, LauncherIconsDirectory(), Dispatcher, faviconClient, faviconScheduler);
+            _launcherIcons = LauncherIconService.Start(
+                _launchers,
+                LauncherIconsDirectory(),
+                Dispatcher,
+                faviconClient,
+                faviconScheduler,
+                LauncherIconDiagnostics());
             _launcherIcons.SweepOrphansOnce();
             // 启动重试轮：无图标 Url 条目静默重抓一轮（每条目每进程一次，2/s 节流）。
             _launcherIcons.RunStartupRetryRoundOnce();
@@ -113,6 +119,15 @@ public partial class MainWindow
         string.IsNullOrWhiteSpace(_dataDirectory)
             ? Path.Combine(Path.GetTempPath(), "fts-launcher-icons")
             : Path.Combine(_dataDirectory, "launcher-icons");
+
+    /// <summary>图标管线诊断日志（launcher-icon.log，批次 2026-11-16 E3 日志收敛）：与
+    /// update.log 同款 DiagnosticsLog 基座、同落数据根 logs。无数据目录的易失回退（窗口
+    /// 直连构造/测试）不落盘——仓库工作流的临时写入只进 TestResults，不再往 %TEMP% 写
+    /// 与安装版共用的日志文件。</summary>
+    private DiagnosticsLog? LauncherIconDiagnostics() =>
+        string.IsNullOrWhiteSpace(_dataDirectory)
+            ? null
+            : new DiagnosticsLog(Path.Combine(_dataDirectory, "logs", LauncherIconService.DiagnosticLogFileName));
 
     internal LauncherCatalog LaunchersForTests() => _launchers;
 

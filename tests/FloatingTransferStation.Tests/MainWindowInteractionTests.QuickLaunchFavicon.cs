@@ -209,6 +209,99 @@ public sealed partial class MainWindowInteractionTests
         Assert.AreEqual(requestsAfterFailure, handler.Requests.Count, "TTL 内负缓存命中＝零新请求（防抖）。");
     }
 
+    [STATestMethod]
+    public void Favicon_FailureLog_LandsInDataRootLogsWithoutSchedulerFaults()
+    {
+        // 日志收敛（批次 2026-11-16 E3）：图标管线失败分类经 DiagnosticsLog 落
+        // <数据根>\logs\launcher-icon.log（一行一记录、有界），退役无上限追加的 %TEMP% 旧日志；
+        // 「阶梯未产出」只记一条业务结果，不再伴随许可双重释放的 SemaphoreFullException。
+        using var handler = new FakeFaviconHandler();
+        using var directory = new TestDirectory();
+        var iconsDir = Path.Combine(directory.Root, "launcher-icons");
+        var logPath = Path.Combine(directory.Root, "logs", LauncherIconService.DiagnosticLogFileName);
+        var store = new LocalStore(AppPaths.ForTests(directory.Root), new AtomicTextWriter());
+        var catalog = LauncherCatalog.LoadAsync(store, _ => { }).GetAwaiter().GetResult();
+        var item = new LauncherItem(
+            Guid.NewGuid(), LauncherKind.Url, "https://dead.example.com/", "dead", DateTimeOffset.UtcNow);
+        catalog.AddRangeAsync([item]).GetAwaiter().GetResult();
+
+        using var client = new FaviconClient(handler);
+        using var scheduler = new FaviconFetchScheduler();
+        client.OriginPermitFactory = scheduler.AcquireAsync;
+        var uiDispatcher = Dispatcher.CurrentDispatcher;
+        using var service = LauncherIconService.Start(
+            catalog, iconsDir, uiDispatcher, client, scheduler, new DiagnosticsLog(logPath));
+
+        var (icon, done) = RequestIconAndWait(service, item, uiDispatcher, TimeSpan.FromSeconds(20));
+
+        Assert.IsTrue(done, "失败也必须完成等待者（占位回退）。");
+        Assert.IsNull(icon, "阶梯全灭＝无图标（字形回退态）。");
+        var lines = ReadLogWhenSettled(logPath);
+        Assert.AreEqual(1, lines.Length, "一次失败的阶梯恰记一条分类（无许可异常伴随）。");
+        StringAssert.Contains(lines[0], "|图标|失败|key=");
+        StringAssert.Contains(lines[0], " favicon 阶梯未产出 kind=Exhausted host=dead.example.com");
+        Assert.IsFalse(lines[0].Contains("dead.example.com/", StringComparison.Ordinal), "隐私红线：分类日志不得携带路径。");
+        AssertNoSchedulerFault(lines);
+    }
+
+    [STATestMethod]
+    public void Favicon_ShutdownWhileFetchInFlight_ConvergesQuietly()
+    {
+        // 停机收敛（批次 2026-11-16 E3）：抓取挂在网络请求上时关闭——在途抓取按取消语义
+        // 收束、等待者被完成，不产生 ObjectDisposedException／SemaphoreFullException 级的失败记录。
+        using var handler = new HangingFaviconHandler();
+        using var directory = new TestDirectory();
+        var iconsDir = Path.Combine(directory.Root, "launcher-icons");
+        var logPath = Path.Combine(directory.Root, "logs", LauncherIconService.DiagnosticLogFileName);
+        var store = new LocalStore(AppPaths.ForTests(directory.Root), new AtomicTextWriter());
+        var catalog = LauncherCatalog.LoadAsync(store, _ => { }).GetAwaiter().GetResult();
+        var item = new LauncherItem(
+            Guid.NewGuid(), LauncherKind.Url, "https://hanging.example.com/", "hanging", DateTimeOffset.UtcNow);
+        catalog.AddRangeAsync([item]).GetAwaiter().GetResult();
+
+        using var client = new FaviconClient(handler);
+        using var scheduler = new FaviconFetchScheduler();
+        client.OriginPermitFactory = scheduler.AcquireAsync;
+        var uiDispatcher = Dispatcher.CurrentDispatcher;
+        var service = LauncherIconService.Start(
+            catalog, iconsDir, uiDispatcher, client, scheduler, new DiagnosticsLog(logPath));
+        try
+        {
+            var completed = false;
+            service.RequestIcon(item, _ => completed = true);
+            // 超时未进入请求＝TimeoutException 直接判失败（在途抓取的前提）。
+            handler.WaitForEntryAsync().GetAwaiter().GetResult();
+
+            service.Dispose();
+
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (!completed && DateTime.UtcNow < deadline)
+            {
+                PumpDispatcherFor(uiDispatcher, TimeSpan.FromMilliseconds(20));
+            }
+
+            Assert.IsTrue(completed, "停机后在途抓取必须按取消语义收束并完成等待者。");
+        }
+        finally
+        {
+            // 幂等：无论上方是否已停机，离开时再收束一次。
+            service.Dispose();
+        }
+
+        AssertNoSchedulerFault(ReadLogWhenSettled(logPath));
+    }
+
+    /// <summary>日志在完成回调投递之前即已写完（写点先于 CompleteRequest）；文件不存在视作零条。</summary>
+    private static string[] ReadLogWhenSettled(string logPath) =>
+        File.Exists(logPath) ? File.ReadAllLines(logPath) : [];
+
+    private static void AssertNoSchedulerFault(string[] lines)
+    {
+        var text = string.Join("\n", lines);
+        Assert.IsFalse(text.Contains("SemaphoreFullException", StringComparison.Ordinal), text);
+        Assert.IsFalse(text.Contains("ObjectDisposedException", StringComparison.Ordinal), text);
+    }
+
     private static byte[] Png96() => TestPng(96, 96);
 
     private static byte[] Png32() => TestPng(32, 32);
@@ -312,6 +405,23 @@ public sealed partial class MainWindowInteractionTests
         using var output = new MemoryStream();
         encoder.Save(output);
         return output.ToArray();
+    }
+
+    /// <summary>挂起的假 handler：请求挂到令牌取消为止（停机收敛用例的在途抓取）。</summary>
+    private sealed class HangingFaviconHandler : HttpMessageHandler
+    {
+        private readonly TaskCompletionSource _entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task WaitForEntryAsync() => _entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request,
+            CancellationToken cancellationToken)
+        {
+            _entered.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new ByteArrayContent([]) };
+        }
     }
 
     private sealed class FakeFaviconHandler : HttpMessageHandler

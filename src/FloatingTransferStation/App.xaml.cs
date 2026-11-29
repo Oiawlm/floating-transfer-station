@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Threading;
 using FloatingTransferStation.Models;
@@ -16,11 +17,31 @@ public partial class App : Application
     private AppLifecycleService? _lifecycle;
     private ClipboardAccessService? _clipboardAccess;
 
+    // 进程生命周期日志（批次 2026-11-16 E3）：<数据根>\logs\lifecycle.log——启动、各类
+    // 提前退出、优雅关闭、致命异常与进程退出都经它留下「谁、何时、为什么」。装配失败
+    // 即无日志运行，绝不影响启动本身。
+    private LifecycleLog? _lifecycleLog;
+
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        var startupWatch = Stopwatch.StartNew();
+        // FTS_PREVIEW_DATA_DIR / FTS_PREVIEW_THEME 仅供本机预览与截图取证：
+        // 用隔离数据目录启动，并可强制亮/暗主题，绝不触碰已安装应用的数据。
+        var previewDataDirectory = Environment.GetEnvironmentVariable("FTS_PREVIEW_DATA_DIR");
+        var isPreviewInstance = !string.IsNullOrWhiteSpace(previewDataDirectory);
+        _lifecycleLog = CreateLifecycleLog(previewDataDirectory);
+        if (_lifecycleLog is { } lifecycleLog)
+        {
+            // 挂钩进程存活期常驻（不摘除）：退出收尾阶段的未处理异常同样要留痕。
+            _ = LifecycleExceptionHooks.Attach(lifecycleLog);
+            SessionEnding += (_, sessionArgs) => lifecycleLog.SessionEnding(sessionArgs.ReasonSessionEnding.ToString());
+            lifecycleLog.ProcessStarted(isPreviewInstance, e.Args);
+        }
+
         DispatcherUnhandledException += (_, args) =>
         {
+            _lifecycleLog?.DispatcherUnhandledException(args.Exception);
             MessageBox.Show(
                 $"发生未处理的错误：{args.Exception.Message}",
                 ProductIdentity.DisplayName,
@@ -30,9 +51,6 @@ public partial class App : Application
         };
         try
         {
-            // FTS_PREVIEW_DATA_DIR / FTS_PREVIEW_THEME 仅供本机预览与截图取证：
-            // 用隔离数据目录启动，并可强制亮/暗主题，绝不触碰已安装应用的数据。
-            var previewDataDirectory = Environment.GetEnvironmentVariable("FTS_PREVIEW_DATA_DIR");
             var previewTheme = Environment.GetEnvironmentVariable("FTS_PREVIEW_THEME");
             var isRelaunchedAfterRelocation = e.Args.Contains(DataDirectoryChangeService.RelaunchArgument);
 
@@ -51,6 +69,10 @@ public partial class App : Application
                         MessageBoxImage.Information);
                 }
 
+                _lifecycleLog?.StartupAborted(
+                    isRelaunchedAfterRelocation
+                        ? "迁移后自动启动等待单实例锁释放超时"
+                        : "单实例锁被占用（另一实例在运行）");
                 Shutdown();
                 return;
             }
@@ -58,7 +80,6 @@ public partial class App : Application
             // 启动数据根归一（预览实例绝不触碰已安装数据）：旧形状登记经既有原子
             // 管线迁到同父「悬浮中转站」文件夹；失败保旧运行＋状态条告警。
             // 成功路径与设置内手动变更同路（--relocated 拉起新实例，本实例退出）。
-            var isPreviewInstance = !string.IsNullOrWhiteSpace(previewDataDirectory);
             StartupDataDirectoryMigrationResult? startupMigration = null;
             if (!isPreviewInstance)
             {
@@ -75,6 +96,8 @@ public partial class App : Application
                             MessageBoxImage.Information);
                     }
 
+                    _lifecycleLog?.StartupAborted(
+                        $"数据目录启动迁移已提交，本实例让位给迁移后的新实例（{startupMigration.Warning ?? "无提示"}）");
                     Shutdown();
                     return;
                 }
@@ -198,7 +221,8 @@ public partial class App : Application
                     packagedActivator: new FloatingTransferStation.Launcher.ShellPackagedAppActivator().Activate),
                 defaultSubgroup: defaultSubgroup,
                 aiImageNamingScheduler: aiImageNaming,
-                clipboardAccess: clipboardAccess);
+                clipboardAccess: clipboardAccess,
+                lifecycleLog: _lifecycleLog);
             MainWindow = window;
             // 先显示收起态窗口：分类轨只依赖已装载的偏好与设置，板面数据转入
             // 后台装载，大数据量不再拖住启动到可见的时间（见 LoadBoardInBackgroundAsync）。
@@ -229,9 +253,11 @@ public partial class App : Application
                         }
                     },
                     TaskScheduler.FromCurrentSynchronizationContext());
+            _lifecycleLog?.StartupCompleted(startupWatch.Elapsed);
         }
         catch (Exception exception)
         {
+            _lifecycleLog?.StartupFailed(exception);
             MessageBox.Show(
                 $"悬浮中转站启动失败：{exception.Message}",
                 ProductIdentity.DisplayName,
@@ -323,8 +349,32 @@ public partial class App : Application
         }
     }
 
+    /// <summary>
+    /// 生命周期日志的落点解析，先于一切启动逻辑就绪：预览实例用预览数据目录，常规实例读
+    /// 登记的数据目录（与主流程同一解析）。登记读取或路径解析失败即无日志运行——日志
+    /// 绝不反过来影响启动（真实的数据目录故障由主流程照常报「启动失败」）。
+    /// </summary>
+    private static LifecycleLog? CreateLifecycleLog(string? previewDataDirectory)
+    {
+        try
+        {
+            var dataDirectory = string.IsNullOrWhiteSpace(previewDataDirectory)
+                ? AppPaths.CreateDefault(new WindowsDataDirectorySettings()).DataDirectory
+                : AppPaths.ForTests(previewDataDirectory).DataDirectory;
+            return new LifecycleLog(LifecycleLog.PathFor(dataDirectory));
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or ArgumentException or
+                System.Security.SecurityException or NotSupportedException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
     protected override void OnExit(ExitEventArgs e)
     {
+        // 退出记录先于一切收尾：其后任一步出问题，「进程退出」之前的最后一条记录就是线索。
+        _lifecycleLog?.ProcessExited(e.ApplicationExitCode);
         _clipboardAccess?.Dispose();
         _lifecycle?.Dispose();
         base.OnExit(e);

@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Automation;
@@ -246,6 +247,9 @@ public partial class MainWindow : Window
         // 否则窗口销毁期的失焦回调会在封门后再注册操作并抛出异常。
         CommitCardTextEditing();
         _ = TrySetGlobalHotkey(false);
+        // 生命周期日志：优雅关闭的起点（谁发起）与终点（冲刷保存落定）——每条退出路径都留痕。
+        var shutdownWatch = Stopwatch.StartNew();
+        _lifecycleLog?.ShutdownStarted(_pendingExitReason ?? DefaultExitReason);
         var operationCancellation = _windowOperationCancellation;
         try
         {
@@ -260,8 +264,9 @@ public partial class MainWindow : Window
             operationCancellation.Dispose();
             _allowClose = true;
             _ = Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(Close));
+            _lifecycleLog?.ShutdownCompleted(shutdownWatch.Elapsed);
         }
-        catch (Exception)
+        catch (Exception exception)
         {
             operationCancellation.Dispose();
             _windowOperationCancellation = new CancellationTokenSource();
@@ -269,8 +274,13 @@ public partial class MainWindow : Window
             IsEnabled = true;
             _topmostTimer.Start();
             ShowStatus("退出前保存失败，悬浮中转站暂未关闭。");
+            _lifecycleLog?.ShutdownFailed(exception);
         }
     }
+
+    /// <summary>未显式登记原因时的关闭原因：窗口关闭请求本身（Alt+F4、任务管理器「结束
+    /// 任务」、外部 WM_CLOSE 等同路到达）。</summary>
+    private const string DefaultExitReason = "窗口关闭请求（Alt+F4／任务管理器结束任务／外部关闭请求）";
 
     /// <summary>关闭排空等待上界（2026-11-16 R4）：在途操作（含送达）总体有界，超时
     /// 记录后继续关——「关不掉→被安装器强杀」的链条（H4）就此闭合。10s 覆盖最慢

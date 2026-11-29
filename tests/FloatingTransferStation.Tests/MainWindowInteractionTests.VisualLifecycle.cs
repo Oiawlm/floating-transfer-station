@@ -1935,6 +1935,38 @@ public sealed partial class MainWindowInteractionTests
     }
 
     [STATestMethod]
+    public void Close_LifecycleLogRecordsShutdownStartAndCompletion()
+    {
+        // 生命周期日志（批次 2026-11-16 E3）：优雅关闭的起点（谁发起）与终点（冲刷保存落定）
+        // 留痕于 <数据根>\logs\lifecycle.log——任何退出路径都留下「谁、何时、为什么」。
+        using var directory = new TestDirectory();
+        var logPath = LifecycleLog.PathFor(directory.Root);
+        var window = CreateWindow(directory, new BoardService(), lifecycleLog: new LifecycleLog(logPath));
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        EventHandler closedHandler = (_, _) => closed.TrySetResult();
+        window.Closed += closedHandler;
+        try
+        {
+            window.RequestApplicationExit();
+            PumpDispatcherUntil(window.Dispatcher, closed.Task);
+        }
+        finally
+        {
+            window.Closed -= closedHandler;
+            if (!closed.Task.IsCompleted)
+            {
+                CloseWindowWithoutSaving(window);
+            }
+        }
+
+        // 窗口已销毁、日志不再有并发写入，此刻读回是确定性的。
+        var text = File.ReadAllText(logPath);
+        StringAssert.Contains(text, "|关闭|里程碑|优雅关闭开始 原因=用户请求退出（设置页「退出悬浮中转站」）");
+        StringAssert.Contains(text, "|关闭|里程碑|优雅关闭完成 耗时=");
+        Assert.IsFalse(text.Contains("|关闭|失败|", StringComparison.Ordinal), "正常关闭不得出现关闭失败记录。");
+    }
+
+    [STATestMethod]
     public void Close_FinalSaveFailureReplacesCanceledClipboardTokenAndCapturesNextUpdate()
     {
         using var directory = new TestDirectory();

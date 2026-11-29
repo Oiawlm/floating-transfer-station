@@ -387,8 +387,14 @@ public partial class MainWindow : Window, ISettingsHost
         return true;
     }
 
-    /// <summary>触发主窗既有 Closing 冲刷序列（记录冲刷、看板与窗口设置保存），不得绕过。</summary>
-    public void RequestApplicationExit() => Close();
+    /// <summary>触发主窗既有 Closing 冲刷序列（记录冲刷、看板与窗口设置保存），不得绕过。
+    /// 关闭原因在此登记（生命周期日志）：本入口＝设置页「退出悬浮中转站」；更新流先登记
+    /// 自己的原因再经此关闭，故用 ??= 保留在先者。</summary>
+    public void RequestApplicationExit()
+    {
+        _pendingExitReason ??= "用户请求退出（设置页「退出悬浮中转站」）";
+        Close();
+    }
 
     private static DesignTheme ResolveTheme(ThemePreference themeMode) =>
         DesignThemeManager.PreviewOverride is { } preview
