@@ -51,7 +51,8 @@ internal sealed class ClipboardStaWorker : IDisposable
         return WaitWithTimeoutAsync(completion.Task, timeout, cancellationToken, worker);
     }
 
-    /// <summary>同步形态（调用方为后台线程时使用；禁止在 UI 线程调用）。</summary>
+    /// <summary>同步形态：调用线程有界阻塞，上限＝timeout（UI 线程上调用同样会在操作完成时
+    /// 返回或超时抛出——续体不捕获调用方同步上下文，不会死锁）。</summary>
     public T Run<T>(Func<T> operation, TimeSpan timeout) =>
         RunAsync(operation, timeout).GetAwaiter().GetResult();
 
@@ -87,8 +88,10 @@ internal sealed class ClipboardStaWorker : IDisposable
     {
         try
         {
-            await operation.WaitAsync(timeout, cancellationToken);
-            return await operation;
+            // 续体不得捕获调用方的同步上下文：同步形态 Run 在 UI 线程上以不泵消息的
+            // GetResult 阻塞，续体排队回该线程即互等死锁（v1.72.1 回归）。
+            await operation.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+            return await operation.ConfigureAwait(false);
         }
         catch (TimeoutException)
         {
