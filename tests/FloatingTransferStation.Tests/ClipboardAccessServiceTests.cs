@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using FloatingTransferStation.Services;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
 
@@ -36,6 +37,42 @@ public sealed class ClipboardAccessServiceTests
 
         // 弃置的线程被换新：后续操作立即在新线程成功（不因挂死线程失去服务能力）。
         Assert.AreEqual(42, await worker.RunAsync(() => 42, TimeSpan.FromSeconds(5)));
+    }
+
+    [TestMethod]
+    [TestCategory("Adversarial")]
+    public async Task ClipboardSta_SyncRunOnDispatcherThreadReturnsAndTimesOut()
+    {
+        // v1.72.1 回归（2026-11-29）：同步形态 Run 在界面线程上以不泵消息的 GetResult 阻塞，
+        // 唤醒它的续体却被排队回这条线程——互相等待，硬超时也救不回。复制、送达、设置页复制
+        // 都走这条路。这里在真实 Dispatcher 线程上复现同一调用形态；操作是普通 lambda，
+        // 不触碰剪贴板。收尾用 BeginInvokeShutdown 而非助手的 Dispose（InvokeShutdown）：
+        // 后者同步等关停操作完成，线程被死锁卡住时测试会在收尾跟着挂死；被卡线程是
+        // IsBackground，不拖垮测试进程。
+        var dispatcherThread = new StaDispatcherThread();
+        using var worker = new ClipboardStaWorker();
+        try
+        {
+            var fast = await InvokeSyncRunOnDispatcherAsync(
+                dispatcherThread.Dispatcher,
+                () => worker.Run(() => 1, TimeSpan.FromSeconds(2)));
+
+            Assert.AreEqual(typeof(DispatcherSynchronizationContext), fast.SyncContextType,
+                "调用必须发生在 Dispatcher 同步上下文上，否则复现不了界面线程的调用形态。");
+            Assert.AreEqual(1, fast.Value, "界面线程上的同步 Run 必须在操作完成时立即返回。");
+
+            var slow = await InvokeSyncRunOnDispatcherAsync(
+                dispatcherThread.Dispatcher,
+                () => worker.Run(() => { Thread.Sleep(3_000); return 0; }, TimeSpan.FromMilliseconds(300)));
+
+            Assert.AreEqual(typeof(DispatcherSynchronizationContext), slow.SyncContextType);
+            Assert.IsInstanceOfType(slow.Error, typeof(ClipboardTimeoutException),
+                "超时必须在界面线程上如期抛出，不得被排队回该线程的续体卡成永久阻塞。");
+        }
+        finally
+        {
+            dispatcherThread.Dispatcher.BeginInvokeShutdown(DispatcherPriority.Background);
+        }
     }
 
     [TestMethod]
@@ -347,6 +384,34 @@ public sealed class ClipboardAccessServiceTests
             },
             ClipboardFormatCodecs.DecodeStringListMarker(batchFormats[1].Bytes));
     }
+
+    /// <summary>在 Dispatcher 线程上执行一次同步调用，结果经 TCS 回传；测试侧以 10 秒看门狗
+    /// 等待——被测调用自身的上限是其 timeout（远小于看门狗），超时未归即死锁回归。</summary>
+    private static async Task<DispatcherCall> InvokeSyncRunOnDispatcherAsync(Dispatcher dispatcher, Func<int> call)
+    {
+        var completion = new TaskCompletionSource<DispatcherCall>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = 0;
+        _ = dispatcher.InvokeAsync(() =>
+        {
+            Interlocked.Exchange(ref started, 1);
+            var syncContextType = SynchronizationContext.Current?.GetType();
+            try
+            {
+                completion.TrySetResult(new DispatcherCall(call(), syncContextType, null));
+            }
+            catch (Exception exception)
+            {
+                completion.TrySetResult(new DispatcherCall(0, syncContextType, exception));
+            }
+        });
+
+        var settled = await Task.WhenAny(completion.Task, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+        Assert.AreSame(completion.Task, settled,
+            $"ClipboardStaWorker.Run 在 Dispatcher 线程上 10 秒未返回（调用已开始={started}）——同步等待与界面线程互相等待的死锁回归。");
+        return await completion.Task.ConfigureAwait(false);
+    }
+
+    private sealed record DispatcherCall(int Value, Type? SyncContextType, Exception? Error);
 
     private static async Task<bool> TryWriteOnStaAsync(ClipboardAccessService service, DataObject payload)
     {
